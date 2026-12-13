@@ -12,17 +12,20 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"text/tabwriter"
 	"time"
 )
 
 type Options struct {
+	Sensitive       bool
 	Command         string
 	Unit            string
 	Pattern         string
@@ -70,6 +73,7 @@ type JournalEntry struct {
 }
 
 type ConfigFile struct {
+	Owner    string `json:"owner,omitempty"`
 	Path     string `json:"path"`
 	SHA256   string `json:"sha256,omitempty"`
 	Mode     string `json:"mode,omitempty"`
@@ -107,6 +111,7 @@ type Report struct {
 }
 
 type Summary struct {
+	Incomplete int `json:"incomplete"`
 	Total      int `json:"total"`
 	Active     int `json:"active"`
 	Inactive   int `json:"inactive"`
@@ -1981,6 +1986,7 @@ func parseFlags() Options {
 	flag.BoolVar(&o.IncludeUser, "user", false, "inspect user manager")
 	flag.BoolVar(&o.Deep, "deep", false, "include journals, dependencies, config hashes and process data")
 	flag.BoolVar(&o.Strict, "strict", false, "exit nonzero when findings are high risk")
+	flag.BoolVar(&o.Sensitive, "sensitive", false, "include potentially sensitive command and journal data")
 	flag.Parse()
 	if flag.NArg() > 0 && o.Unit == "" {
 		o.Unit = flag.Arg(0)
@@ -2006,12 +2012,27 @@ func parseFlags() Options {
 	return o
 }
 
+// limitedBuffer rejects oversized command output rather than silently truncating evidence.
+type limitedBuffer struct {
+	bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if len(p) > b.limit-b.Len() {
+		return 0, errors.New("command output exceeds safety limit")
+	}
+	return b.Buffer.Write(p)
+}
+
 func execute(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, name, args...)
-	cmd.Env = os.Environ()
-	var stdout, stderr bytes.Buffer
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "SYSTEMD_COLORS=0")
+	var stdout, stderr limitedBuffer
+	stdout.limit = 16 << 20
+	stderr.limit = 1 << 20
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
@@ -2103,7 +2124,7 @@ func listUnits(ctx context.Context, o Options) ([]Unit, error) {
 func parseProperties(raw string) map[string]string {
 	props := make(map[string]string)
 	var last string
-	for _, line := range strings.Split(raw, "\n") {
+	for _, line := range strings.Split(strings.TrimRight(raw, "\r\n"), "\n") {
 		if idx := strings.IndexByte(line, '='); idx > 0 {
 			last = line[:idx]
 			props[last] = line[idx+1:]
@@ -2115,7 +2136,7 @@ func parseProperties(raw string) map[string]string {
 }
 
 func property(ctx context.Context, o Options, name string) (map[string]string, error) {
-	out, err := execute(ctx, o.Timeout, "systemctl", systemctlArgs(o, "show", name, "--all")...)
+	out, err := execute(ctx, o.Timeout, "systemctl", systemctlArgs(o, "show", "--all", "--", name)...)
 	if err != nil {
 		return nil, err
 	}
@@ -2144,6 +2165,7 @@ func inspectUnit(ctx context.Context, o Options, u Unit) Unit {
 	props, err := property(ctx, o, u.Name)
 	if err != nil {
 		u.Errors = append(u.Errors, err.Error())
+		u.Severity = "unknown"
 		return u
 	}
 	u.Properties = props
@@ -2156,7 +2178,16 @@ func inspectUnit(ctx context.Context, o Options, u Unit) Unit {
 	u.ReverseDependencies = splitUnits(strings.Join([]string{props["RequiredBy"], props["WantedBy"]}, " "))
 	if o.Deep {
 		u.Configuration = configurationFiles(props)
-		u.Processes = readProcesses(props)
+		for _, c := range u.Configuration {
+			if c.Error != "" {
+				u.Errors = append(u.Errors, "configuration evidence incomplete: "+c.Path)
+			}
+		}
+		var processErr error
+		u.Processes, processErr = readProcesses(props)
+		if processErr != nil {
+			u.Errors = append(u.Errors, processErr.Error())
+		}
 		if o.JournalLines > 0 {
 			entries, e := readJournal(ctx, o, u.Name)
 			if e != nil {
@@ -2166,7 +2197,10 @@ func inspectUnit(ctx context.Context, o Options, u Unit) Unit {
 			}
 		}
 	}
-	u.Findings = assess(u)
+	u.Findings = assess(u, o.Scope)
+	if !o.Sensitive {
+		redact(&u)
+	}
 	for _, f := range u.Findings {
 		u.Score += f.Weight
 	}
@@ -2174,6 +2208,8 @@ func inspectUnit(ctx context.Context, o Options, u Unit) Unit {
 		u.Score = 100
 	}
 	switch {
+	case len(u.Errors) > 0 && u.Score < 25:
+		u.Severity = "unknown"
 	case u.Score >= 60:
 		u.Severity = "high"
 	case u.Score >= 25:
@@ -2210,7 +2246,10 @@ func readJournal(ctx context.Context, o Options, unit string) ([]JournalEntry, e
 			continue
 		}
 		get := func(k string) string { var v string; _ = json.Unmarshal(obj[k], &v); return v }
-		priority, _ := strconv.Atoi(get("PRIORITY"))
+		priority, e := strconv.Atoi(get("PRIORITY"))
+		if e != nil || priority < 0 || priority > 7 {
+			priority = -1
+		}
 		timestamp := get("__REALTIME_TIMESTAMP")
 		if n, e := strconv.ParseInt(timestamp, 10, 64); e == nil {
 			timestamp = time.UnixMicro(n).UTC().Format(time.RFC3339Nano)
@@ -2250,6 +2289,9 @@ func hashFile(path string) ConfigFile {
 		return c
 	}
 	c.Size = info.Size()
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		c.Owner = fmt.Sprintf("%d:%d", st.Uid, st.Gid)
+	}
 	c.Mode = info.Mode().String()
 	c.Modified = info.ModTime().UTC().Format(time.RFC3339)
 	if !info.Mode().IsRegular() {
@@ -2267,24 +2309,81 @@ func hashFile(path string) ConfigFile {
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err = io.Copy(h, io.LimitReader(f, 16*1024*1024+1)); err != nil {
+	n, err := io.Copy(h, io.LimitReader(f, 16*1024*1024+1))
+	if err != nil {
 		c.Error = err.Error()
+		return c
+	}
+	if n > 16*1024*1024 || n != info.Size() {
+		c.Error = "file size changed during inspection"
 		return c
 	}
 	c.SHA256 = hex.EncodeToString(h.Sum(nil))
 	return c
 }
 
-func readProcesses(props map[string]string) []Process {
-	pid, _ := strconv.Atoi(props["MainPID"])
-	if pid <= 0 {
-		return nil
+// Enumerate descendant cgroups on unified cgroup v2 systems.
+func readProcesses(props map[string]string) ([]Process, error) {
+	pids := map[int]bool{}
+	if pid, _ := strconv.Atoi(props["MainPID"]); pid > 0 {
+		pids[pid] = true
 	}
-	p, err := readProcess(pid)
-	if err != nil {
-		return nil
+	var collectionErr error
+	cg := props["ControlGroup"]
+	if cg != "" && cg != "/" && strings.HasPrefix(cg, "/") {
+		root := filepath.Join("/sys/fs/cgroup", filepath.Clean(cg))
+		collectionErr = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			raw, err := os.ReadFile(filepath.Join(path, "cgroup.procs"))
+			if err != nil {
+				return err
+			}
+			for _, field := range strings.Fields(string(raw)) {
+				if pid, e := strconv.Atoi(field); e == nil && pid > 0 {
+					pids[pid] = true
+				}
+				if len(pids) > 4096 {
+					return errors.New("process collection limit exceeded")
+				}
+			}
+			return nil
+		})
 	}
-	return []Process{p}
+	ids := make([]int, 0, len(pids))
+	for pid := range pids {
+		ids = append(ids, pid)
+	}
+	sort.Ints(ids)
+	var result []Process
+	for _, pid := range ids {
+		p, err := readProcess(pid)
+		if err == nil {
+			result = append(result, p)
+		} else if collectionErr == nil {
+			collectionErr = err
+		}
+	}
+	return result, collectionErr
+}
+
+// Conservative default: omit entire potentially sensitive fields, not just known token patterns.
+func redact(u *Unit) {
+	for k := range u.Properties {
+		if strings.HasPrefix(k, "Exec") && strings.Contains(u.Properties[k], "argv[]=") || strings.Contains(k, "Environment") || strings.Contains(k, "Credential") || strings.HasPrefix(k, "SetCredential") || k == "StatusText" {
+			u.Properties[k] = "[redacted]"
+		}
+	}
+	for i := range u.Processes {
+		u.Processes[i].Command = ""
+	}
+	for i := range u.Journal {
+		u.Journal[i].Message = "[redacted]"
+	}
 }
 
 func readProcess(pid int) (Process, error) {
@@ -2329,7 +2428,7 @@ func addFinding(findings *[]Finding, code, severity, message string, weight int)
 	*findings = append(*findings, Finding{Code: code, Severity: severity, Message: message, Weight: weight})
 }
 
-func assess(u Unit) []Finding {
+func assess(u Unit, scope string) []Finding {
 	p := u.Properties
 	findings := []Finding{}
 	if u.Active == "failed" {
@@ -2342,14 +2441,14 @@ func assess(u Unit) []Finding {
 		addFinding(&findings, "RESULT", "high", "Last service result: "+p["Result"], 35)
 	}
 	if n, _ := strconv.Atoi(p["NRestarts"]); n >= 10 {
-		addFinding(&findings, "RESTART_STORM", "high", fmt.Sprintf("Service has restarted %d times", n), 40)
+		addFinding(&findings, "RESTART_COUNT", "medium", fmt.Sprintf("Cumulative automatic restart count: %d", n), 20)
 	} else if n >= 3 {
 		addFinding(&findings, "RESTARTS", "medium", fmt.Sprintf("Service has restarted %d times", n), 20)
 	}
 	if p["NeedDaemonReload"] == "yes" {
 		addFinding(&findings, "DAEMON_RELOAD", "medium", "Unit definition changed and manager reload is needed", 20)
 	}
-	if p["User"] == "root" || (p["User"] == "" && u.Active == "active") {
+	if scope == "system" && (p["User"] == "root" || (p["User"] == "" && u.Active == "active")) {
 		if p["NoNewPrivileges"] == "no" && p["DynamicUser"] != "yes" {
 			addFinding(&findings, "PRIVILEGE", "low", "Privileged service without NoNewPrivileges", 8)
 		}
@@ -2360,7 +2459,7 @@ func assess(u Unit) []Finding {
 	if p["MemoryAccounting"] == "yes" && p["MemoryMax"] != "" && p["MemoryMax"] != "infinity" {
 		cur, _ := strconv.ParseUint(p["MemoryCurrent"], 10, 64)
 		max, _ := strconv.ParseUint(p["MemoryMax"], 10, 64)
-		if max > 0 && cur > max*9/10 {
+		if max > 0 && cur > max-max/10 {
 			addFinding(&findings, "MEMORY", "medium", "Memory usage exceeds 90 percent of configured limit", 25)
 		}
 	}
@@ -2368,8 +2467,8 @@ func assess(u Unit) []Finding {
 		addFinding(&findings, "OOM", "high", "Out-of-memory event reported", 30)
 	}
 	for _, j := range u.Journal {
-		if j.Priority <= 3 && j.Message != "" {
-			addFinding(&findings, "JOURNAL_ERROR", "low", "Recent high-priority journal message: "+truncate(j.Message, 120), 4)
+		if j.Priority >= 0 && j.Priority <= 3 && j.Message != "" {
+			addFinding(&findings, "JOURNAL_ERROR", "low", "Recent high-priority journal message (inspect journal for details)", 4)
 			break
 		}
 	}
@@ -2397,7 +2496,7 @@ func truncate(s string, n int) string {
 
 func collect(ctx context.Context, o Options) (Report, error) {
 	host, _ := os.Hostname()
-	report := Report{Version: "1.0.0", Host: host, Generated: time.Now().UTC().Format(time.RFC3339Nano), Command: o.Command, Scope: o.Scope, Units: []Unit{}}
+	report := Report{Version: "1.1.0", Host: host, Generated: time.Now().UTC().Format(time.RFC3339Nano), Command: o.Command, Scope: o.Scope, Units: []Unit{}}
 	units, err := listUnits(ctx, o)
 	if err != nil {
 		return report, err
@@ -2436,6 +2535,9 @@ func collect(ctx context.Context, o Options) (Report, error) {
 	report.Units = ordered
 	for _, u := range report.Units {
 		report.Summary.Total++
+		if len(u.Errors) > 0 {
+			report.Summary.Incomplete++
+		}
 		switch u.Active {
 		case "active":
 			report.Summary.Active++
@@ -2537,6 +2639,10 @@ func compare(before, after Report) DiffReport {
 			d.Changes = append(d.Changes, Change{Unit: name, Kind: "removed"})
 			continue
 		}
+		if a.Severity == "unknown" || b.Severity == "unknown" {
+			d.Changes = append(d.Changes, Change{Unit: name, Kind: "incomplete"})
+			continue
+		}
 		fields := [][3]string{{"active", a.Active, b.Active}, {"sub", a.Sub, b.Sub}, {"load", a.Load, b.Load}, {"file_state", a.FileState, b.FileState}, {"risk", strconv.Itoa(a.Score), strconv.Itoa(b.Score)}}
 		for _, v := range fields {
 			if v[1] != v[2] {
@@ -2548,13 +2654,48 @@ func compare(before, after Report) DiffReport {
 				d.Changes = append(d.Changes, Change{Unit: name, Kind: "property", Field: k, Before: a.Properties[k], After: b.Properties[k]})
 			}
 		}
-		ac := map[string]string{}
+		ac, bc := map[string]ConfigFile{}, map[string]ConfigFile{}
 		for _, c := range a.Configuration {
-			ac[c.Path] = c.SHA256
+			ac[c.Path] = c
 		}
 		for _, c := range b.Configuration {
-			if previous, ok := ac[c.Path]; ok && previous != c.SHA256 {
-				d.Changes = append(d.Changes, Change{Unit: name, Kind: "configuration", Field: c.Path, Before: previous, After: c.SHA256})
+			bc[c.Path] = c
+		}
+		paths := map[string]bool{}
+		for k := range ac {
+			paths[k] = true
+		}
+		for k := range bc {
+			paths[k] = true
+		}
+		keys := make([]string, 0, len(paths))
+		for k := range paths {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			x, xok := ac[k]
+			y, yok := bc[k]
+			kind := ""
+			before, after := "", ""
+			switch {
+			case !xok:
+				kind = "configuration_added"
+				after = y.SHA256
+			case !yok:
+				kind = "configuration_removed"
+				before = x.SHA256
+			case x.Error != "" || y.Error != "":
+				kind = "configuration_incomplete"
+				before = x.Error
+				after = y.Error
+			case x.SHA256 != y.SHA256 || x.Mode != y.Mode || x.Owner != y.Owner:
+				kind = "configuration_changed"
+				before = x.SHA256 + " " + x.Mode + " " + x.Owner
+				after = y.SHA256 + " " + y.Mode + " " + y.Owner
+			}
+			if kind != "" {
+				d.Changes = append(d.Changes, Change{Unit: name, Kind: kind, Field: k, Before: before, After: after})
 			}
 		}
 	}
@@ -2570,6 +2711,7 @@ func printTable(w io.Writer, r Report) {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%d\n", u.Name, u.Load, u.Active, u.Sub, u.Score, u.Severity, len(u.Findings))
 	}
 	tw.Flush()
+	fmt.Fprintf(w, "Incomplete inspections: %d\n", r.Summary.Incomplete)
 	fmt.Fprintf(w, "Total=%d Active=%d Inactive=%d Failed=%d HighRisk=%d MediumRisk=%d Findings=%d\n", r.Summary.Total, r.Summary.Active, r.Summary.Inactive, r.Summary.Failed, r.Summary.HighRisk, r.Summary.MediumRisk, r.Summary.Findings)
 }
 
@@ -2619,8 +2761,12 @@ func outputWriter(path string) (io.Writer, func() error, error) {
 	if path == "" || path == "-" {
 		return os.Stdout, func() error { return nil }, nil
 	}
-	f, err := os.Create(path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
 		return nil, nil, err
 	}
 	return f, f.Close, nil
@@ -2678,6 +2824,9 @@ func run(ctx context.Context, o Options) error {
 	if o.Command == "inspect" && o.Unit == "" {
 		return errors.New("inspect requires -unit")
 	}
+	if o.Command == "snapshot" {
+		o.Deep = true
+	}
 	if o.Command == "snapshot" && o.Snapshot == "" {
 		return errors.New("snapshot requires -snapshot path")
 	}
@@ -2686,7 +2835,13 @@ func run(ctx context.Context, o Options) error {
 		return err
 	}
 	if o.Command == "snapshot" {
-		return saveJSON(o.Snapshot, report)
+		if err := saveJSON(o.Snapshot, report); err != nil {
+			return err
+		}
+		if o.Strict && (report.Summary.HighRisk > 0 || report.Summary.Incomplete > 0) {
+			return errors.New("snapshot contains high risk or incomplete inspections")
+		}
+		return nil
 	}
 	if o.Format == "json" {
 		if err = saveJSON(o.Output, report); err != nil {
@@ -2703,6 +2858,9 @@ func run(ctx context.Context, o Options) error {
 			printDetails(w, report)
 		}
 	}
+	if o.Strict && report.Summary.Incomplete > 0 {
+		return fmt.Errorf("%d incomplete inspections", report.Summary.Incomplete)
+	}
 	if o.Strict && report.Summary.HighRisk > 0 {
 		return fmt.Errorf("%d high risk services found", report.Summary.HighRisk)
 	}
@@ -2711,7 +2869,7 @@ func run(ctx context.Context, o Options) error {
 
 func main() {
 	o := parseFlags()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if err := run(ctx, o); err != nil {
 		fmt.Fprintln(os.Stderr, "unit-forensics:", err)
